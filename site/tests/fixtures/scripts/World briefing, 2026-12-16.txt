@@ -1,0 +1,82 @@
+# World briefing, 16 December 2026
+
+*[Intro music fades in]*
+
+**Host:** Good afternoon. It's Wednesday, the sixteenth of December, and this is your world briefing. We have a lot to get through today, from a ceasefire that may finally hold to a new vaccine result.
+
+## Where to focus
+
+1. **The ceasefire talks.** If they hold, energy prices could ease within weeks.
+2. **The new malaria vaccine data.** A large trial showed strong protection in young children.
+3. **India's inflation print.** It shapes what the central bank does in February.
+
+## Geopolitics
+
+### Ceasefire talks resume in Geneva
+
+**Host:** Negotiators returned to Geneva on Tuesday, according to Reuters, 15 December 2026. Both sides said the first day went better than expected.
+
+Here's why it matters. A lasting deal would reopen two shipping lanes.
+
+### Elections in the Pacific
+
+Voters in a small island nation turned out in record numbers, BBC News reported on 15 December 2026.
+
+- Turnout was above 80 percent.
+- Results are due on Friday.
+
+## AI
+
+### A new open model tops coding benchmarks
+
+[SOUND: keyboard clicks]
+
+A research lab released an open-weights model that leads two coding benchmarks, The Verge reported on 15 December 2026. The lab says it runs on a single high-end GPU.
+
+### EU publishes guidance for general-purpose models
+
+The European Commission published new guidance on 15 December 2026. Companies have until March to comment.
+
+## Research and medical advances
+
+### Malaria vaccine trial shows strong protection
+
+A phase three trial reported 78 percent protection in children under five, The Lancet, 15 December 2026.
+
+## Space
+
+### Lunar lander reaches orbit
+
+The lander reached lunar orbit on Tuesday, the agency said on 15 December 2026.
+
+## World economy
+
+### India's retail inflation eases
+
+Retail inflation fell to 3.9 percent in November, government data showed on 15 December 2026.
+
+| Measure | November | October |
+| --- | --- | --- |
+| Retail inflation | 3.9% | 4.4% |
+
+## Two albums to listen to today
+
+### Kind of Blue, Miles Davis
+
+A calm, modal jazz record that rewards close listening.
+
+### Random Access Memories, Daft Punk
+
+Warm, live-played electronic music, good for a long commute.
+
+## Special knowledge
+
+### How mRNA vaccines teach the body
+
+Your cells read a short message and make one harmless protein. The immune system learns its shape.
+
+---
+
+[Outro music]
+
+**Host:** That's all for today. See you tomorrow.
