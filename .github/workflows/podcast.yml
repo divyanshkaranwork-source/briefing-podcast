@@ -119,8 +119,9 @@ jobs:
       - id: check
         env:
           YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          FULL_EPISODE: ${{ vars.YOUTUBE_FULL_EPISODE }}
         run: |
-          if [ -n "$YOUTUBE_REFRESH_TOKEN" ]; then echo "enabled=true" >> "$GITHUB_OUTPUT"; else echo "YouTube isn't set up, so this job does nothing."; fi
+          if [ -n "$YOUTUBE_REFRESH_TOKEN" ] && [ "$FULL_EPISODE" = "true" ]; then echo "enabled=true" >> "$GITHUB_OUTPUT"; else echo "The full episode only goes to YouTube when the YOUTUBE_FULL_EPISODE variable is true. Shorts have their own workflow."; fi
       - if: steps.check.outputs.enabled == 'true'
         uses: actions/checkout@v5
       - if: steps.check.outputs.enabled == 'true'

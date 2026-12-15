@@ -166,3 +166,15 @@ test('forward without a token says what to set', () => {
   e.ctx.setup();
   assert.throws(() => e.ctx.forward(), /GITHUB_TOKEN/);
 });
+
+test('a shorts file goes to the shorts folder, not scripts', () => {
+  const e = env({ props: PROPS, github: okGitHub });
+  e.ctx.setup();
+  const f = e.addFile('Shorts, 2026-12-16.txt', 'text/plain', LONG, 5 * MIN);
+  e.ctx.forward();
+  const put = e.calls.find((c) => c.opts.method === 'put');
+  assert.strictEqual(put.url, 'https://api.github.com/repos/me/briefing-podcast/contents/shorts/Shorts%2C%202026-12-16.txt');
+  assert.strictEqual(f.parent.name, 'Sent');
+  assert.strictEqual(e.ctx.folderFor_('World briefing, 2026-12-16'), 'scripts');
+  assert.strictEqual(e.ctx.folderFor_('Shortsighted notes'), 'scripts');
+});

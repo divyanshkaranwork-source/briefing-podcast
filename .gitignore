@@ -1,3 +1,5 @@
 __pycache__/
 *.mp3
 parts/
+shorts-out/
+*.mp4

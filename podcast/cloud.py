@@ -436,6 +436,34 @@ def youtube_description(script: Path | None) -> str:
 CHUNK = 8 * 1024 * 1024  # a multiple of 256 KB, as resumable uploads require
 
 
+class YouTubeLimit(SystemExit):
+    """YouTube's daily upload limit for the channel, or the project's daily quota, was reached."""
+
+
+def youtube_upload(video: Path, meta: dict, token: str) -> dict:
+    """Resumable upload of one MP4 with its snippet and status. Returns YouTube's video resource."""
+    total = video.stat().st_size
+    base = os.environ.get("YOUTUBE_UPLOAD_URL", "https://www.googleapis.com/upload/youtube/v3/videos")
+    req = urllib.request.Request(f"{base}?uploadType=resumable&part=snippet,status",
+                                 data=json.dumps(meta).encode(), method="POST",
+                                 headers={"Authorization": f"Bearer {token}",
+                                          "Content-Type": "application/json; charset=UTF-8",
+                                          "X-Upload-Content-Type": "video/mp4",
+                                          "X-Upload-Content-Length": str(total)})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            session = r.headers["Location"]
+    except urllib.error.HTTPError as e:
+        info = _safe_json(e.read()).get("error", {})
+        reasons = {x.get("reason") for x in info.get("errors", []) if isinstance(x, dict)}
+        if reasons & {"uploadLimitExceeded", "quotaExceeded", "rateLimitExceeded"}:
+            raise YouTubeLimit(f"YouTube's daily limit was reached ({', '.join(sorted(reasons))}).")
+        raise SystemExit(f"YouTube refused the upload (HTTP {e.code}): {info.get('message', '')}")
+    if not session:
+        raise SystemExit("YouTube gave no upload address.")
+    return _upload_chunks(session, video, total, token)
+
+
 def cmd_youtube(a) -> int:
     if not os.environ.get("YOUTUBE_REFRESH_TOKEN", "").strip():
         print("YouTube isn't set up (no YOUTUBE_REFRESH_TOKEN secret), so this step does nothing.", file=sys.stderr)
@@ -450,24 +478,7 @@ def cmd_youtube(a) -> int:
                     "categoryId": "25", "tags": ["world news", "daily briefing", "podcast"]},
         "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": False, "containsSyntheticMedia": True},
     }
-    token = youtube_access_token()
-    total = video.stat().st_size
-    base = os.environ.get("YOUTUBE_UPLOAD_URL", "https://www.googleapis.com/upload/youtube/v3/videos")
-    req = urllib.request.Request(f"{base}?uploadType=resumable&part=snippet,status",
-                                 data=json.dumps(meta).encode(), method="POST",
-                                 headers={"Authorization": f"Bearer {token}",
-                                          "Content-Type": "application/json; charset=UTF-8",
-                                          "X-Upload-Content-Type": "video/mp4",
-                                          "X-Upload-Content-Length": str(total)})
-    try:
-        with urllib.request.urlopen(req, timeout=60) as r:
-            session = r.headers["Location"]
-    except urllib.error.HTTPError as e:
-        info = _safe_json(e.read()).get("error", {})
-        raise SystemExit(f"YouTube refused the upload (HTTP {e.code}): {info.get('message', '')}")
-    if not session:
-        raise SystemExit("YouTube gave no upload address.")
-    result = _upload_chunks(session, video, total, token)
+    result = youtube_upload(video, meta, youtube_access_token())
     vid = result.get("id")
     status = result.get("status", {}).get("privacyStatus", privacy)
     print(f"Uploaded {title} to YouTube as {status}: https://youtu.be/{vid}", file=sys.stderr)

@@ -1,3 +1,4 @@
 kokoro-onnx>=0.6.1,<0.7
 lameenc>=1.7
 numpy
+pillow>=10

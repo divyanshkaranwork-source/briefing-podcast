@@ -64,7 +64,7 @@ function forward() {
       var text = readText_(file);
       if (text === null) return;  // not a text file or Google Doc; leave it alone
       if (text.length < MIN_CHARS) return;
-      var path = 'scripts/' + repoName_(file.getName()) + '.txt';
+      var path = folderFor_(file.getName()) + '/' + repoName_(file.getName()) + '.txt';
       try {
         putFile_(path, text, 'Add ' + path, cfg);
         file.moveTo(sent);
@@ -91,6 +91,11 @@ function readText_(file) {
 }
 
 /** A file name that is safe in a repository path: letters, digits, spaces, commas, dots and dashes. */
+/** Shorts files ("Shorts, 2026-12-16") go to shorts/, everything else to scripts/. */
+function folderFor_(name) {
+  return /^\s*shorts\b/i.test(String(name)) ? 'shorts' : 'scripts';
+}
+
 function repoName_(name) {
   var base = String(name).replace(/\.(txt|md|text)$/i, '');
   base = base.replace(/[^A-Za-z0-9 ,.\-]+/g, '-').replace(/\s+/g, ' ').replace(/^[ .\-]+|[ .\-]+$/g, '');

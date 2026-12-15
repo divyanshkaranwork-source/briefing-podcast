@@ -1,0 +1,129 @@
+# Turns each new shorts file in shorts/ into 10 to 15 vertical videos and uploads them to YouTube.
+# The daily briefing writes the shorts file; the Drive bridge puts it in shorts/.
+name: Briefing shorts
+
+on:
+  push:
+    branches: [main]
+    paths: ["shorts/**"]
+  workflow_dispatch:
+    inputs:
+      file:
+        description: "Shorts file, like shorts/Shorts, 2026-12-16.txt (empty = newest)"
+        required: false
+        default: ""
+
+concurrency:
+  group: briefing-shorts
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  BATCHES: "5"
+  MAX_STORIES: "15"
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      file: ${{ steps.plan.outputs.file }}
+      count: ${{ steps.plan.outputs.count }}
+      batches: ${{ steps.plan.outputs.batches }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - id: plan
+        env:
+          SHORTS_FILE: ${{ inputs.file }}
+          BEFORE: ${{ github.event_name == 'push' && github.event.before || '' }}
+          AFTER: ${{ github.event_name == 'push' && github.sha || '' }}
+        run: python podcast/shorts.py plan --batches "$BATCHES" --max-stories "$MAX_STORIES" >> "$GITHUB_OUTPUT"
+
+  render:
+    needs: plan
+    if: needs.plan.outputs.file != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        batch: ${{ fromJSON(needs.plan.outputs.batches) }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install -r requirements.txt
+      - name: Install ffmpeg
+        run: command -v ffmpeg || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+      - uses: actions/cache@v4
+        with:
+          path: ~/.briefing-podcast/models
+          key: kokoro-v1.0
+      - name: Make batch ${{ matrix.batch }}
+        env:
+          FILE: ${{ needs.plan.outputs.file }}
+          COUNT: ${{ strategy.job-total }}
+          BATCH: ${{ matrix.batch }}
+          VOICE: ${{ vars.SHORTS_VOICE || vars.PODCAST_VOICE }}
+          SPEED: ${{ vars.SHORTS_SPEED }}
+          SHORTS_MUSIC: ${{ vars.SHORTS_MUSIC }}
+          SHORTS_BRAND: ${{ vars.SHORTS_BRAND }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+        run: python podcast/shorts.py render --file "$FILE" --batch "$BATCH" --batches "$COUNT" --max-stories "$MAX_STORIES" --outdir shorts-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shorts-${{ matrix.batch }}
+          path: shorts-out/
+          retention-days: 3
+
+  upload:
+    needs: [plan, render]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shorts-*
+          path: shorts-out
+          merge-multiple: true
+      - name: Upload to YouTube
+        env:
+          YOUTUBE_PRIVACY: ${{ vars.YOUTUBE_PRIVACY }}
+          SHORTS_SPACING_MINUTES: ${{ vars.SHORTS_SPACING_MINUTES }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python podcast/shorts.py upload --dir shorts-out
+
+  tell-me-if-it-failed:
+    needs: [plan, render, upload]
+    if: failure()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: Message on Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          FILE: ${{ needs.plan.outputs.file }}
+        run: |
+          python3 podcast/cloud.py notify --text "Part of today's YouTube shorts run (${FILE:-no file}) failed. The run's log: $RUN_URL"
