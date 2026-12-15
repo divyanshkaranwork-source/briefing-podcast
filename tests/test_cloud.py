@@ -337,6 +337,191 @@ class TelegramTest(unittest.TestCase):
             cloud.main(["notify", "--text", "hi"])
 
 
+class FakeGoogle:
+    """Stands in for Google's token endpoint and YouTube's resumable upload."""
+
+    def __init__(self, token_reply=(200, {"access_token": "acc-1"}), fail_once_at=None):
+        self.token_reply = token_reply
+        self.fail_once_at = fail_once_at
+        self.received = bytearray()
+        self.meta = None
+        self.token_form = None
+        self.puts = []
+        outer = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def _send(self, code, body=b"", headers=()):
+                self.send_response(code)
+                for k, v in headers:
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path.startswith("/token"):
+                    from urllib.parse import parse_qs
+                    outer.token_form = {k: v[0] for k, v in parse_qs(body.decode()).items()}
+                    code, reply = outer.token_reply
+                    return self._send(code, json.dumps(reply).encode())
+                assert self.headers["Authorization"] == "Bearer acc-1"
+                outer.meta = (self.path, json.loads(body), self.headers["X-Upload-Content-Length"])
+                self._send(200, headers=[("Location", f"{outer.url}/session/1")])
+
+            def do_PUT(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                rng = self.headers["Content-Range"]
+                outer.puts.append(rng)
+                total = int(rng.rsplit("/", 1)[1])
+                if rng.startswith("bytes */"):
+                    if len(outer.received) >= total:
+                        return self._send(200, json.dumps({"id": "vid123"}).encode())
+                    return self._send(308, headers=[("Range", f"bytes=0-{len(outer.received) - 1}")]
+                                      if outer.received else [])
+                start = int(rng.split()[1].split("-")[0])
+                if outer.fail_once_at is not None and start >= outer.fail_once_at:
+                    outer.fail_once_at = None
+                    return self._send(503, b"{}")
+                assert start == len(outer.received), (start, len(outer.received))
+                outer.received += body
+                if len(outer.received) >= total:
+                    return self._send(201, json.dumps({"id": "vid123", "status": {"privacyStatus": "unlisted"}}).encode())
+                self._send(308, headers=[("Range", f"bytes=0-{len(outer.received) - 1}")])
+
+            def log_message(self, *a):
+                pass
+
+        self.httpd = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.httpd.server_port}"
+
+    def close(self):
+        self.httpd.shutdown()
+
+
+class YouTubeTest(unittest.TestCase):
+    KEYS = ("YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET", "YOUTUBE_REFRESH_TOKEN", "YOUTUBE_TOKEN_URL",
+            "YOUTUBE_UPLOAD_URL", "YOUTUBE_PRIVACY")
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.saved = {k: os.environ.get(k) for k in self.KEYS}
+        for k in self.KEYS:
+            os.environ.pop(k, None)
+        os.environ.update({"YOUTUBE_CLIENT_ID": "cid", "YOUTUBE_CLIENT_SECRET": "csecret",
+                           "YOUTUBE_REFRESH_TOKEN": "rtok"})
+        self._sleep = cloud.time.sleep
+        cloud.time.sleep = lambda s: None
+        self._chunk = cloud.CHUNK
+        cloud.CHUNK = 256 * 1024
+        self.video = self.dir / "episode.mp4"
+        self.video.write_bytes(os.urandom(256 * 1024 * 3 + 1000))
+        self.script = self.dir / "World briefing, 2026-12-15.txt"
+        self.script.write_text("World briefing, 2026-12-15\n\nOpening\n\n" + LONG, encoding="utf-8")
+
+    def tearDown(self):
+        cloud.time.sleep = self._sleep
+        cloud.CHUNK = self._chunk
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(self.dir)
+
+    def run_upload(self, g, *extra):
+        os.environ["YOUTUBE_TOKEN_URL"] = g.url + "/token"
+        os.environ["YOUTUBE_UPLOAD_URL"] = g.url + "/upload"
+        link = self.dir / "link.txt"
+        code = cloud.main(["youtube", "--video", str(self.video), "--title", "World briefing, 2026-12-15",
+                           "--script", str(self.script), "--link-file", str(link), *extra])
+        return code, link
+
+    def test_uploads_in_chunks_with_the_right_details(self):
+        g = FakeGoogle()
+        try:
+            code, link = self.run_upload(g)
+        finally:
+            g.close()
+        self.assertEqual(code, 0)
+        self.assertEqual(bytes(g.received), self.video.read_bytes())
+        self.assertEqual(len(g.puts), 4)
+        self.assertEqual(g.token_form, {"client_id": "cid", "client_secret": "csecret", "refresh_token": "rtok",
+                                        "grant_type": "refresh_token"})
+        path, meta, length = g.meta
+        self.assertIn("uploadType=resumable", path)
+        self.assertEqual(length, str(self.video.stat().st_size))
+        self.assertEqual(meta["snippet"]["title"], "World briefing, 15 Dec 2026")
+        self.assertTrue(meta["snippet"]["description"].startswith("Story"))
+        self.assertIn("AI voice", meta["snippet"]["description"])
+        self.assertEqual(meta["status"], {"privacyStatus": "unlisted", "selfDeclaredMadeForKids": False,
+                                          "containsSyntheticMedia": True})
+        self.assertEqual(link.read_text().strip(), "https://youtu.be/vid123")
+
+    def test_resumes_after_a_server_error(self):
+        g = FakeGoogle(fail_once_at=256 * 1024)
+        try:
+            code, _ = self.run_upload(g)
+        finally:
+            g.close()
+        self.assertEqual(code, 0)
+        self.assertEqual(bytes(g.received), self.video.read_bytes())
+        self.assertTrue(any(r.startswith("bytes */") for r in g.puts))
+
+    def test_privacy_comes_from_the_repository_variable(self):
+        os.environ["YOUTUBE_PRIVACY"] = "Private"
+        g = FakeGoogle()
+        try:
+            self.run_upload(g)
+        finally:
+            g.close()
+        self.assertEqual(g.meta[1]["status"]["privacyStatus"], "private")
+        os.environ["YOUTUBE_PRIVACY"] = "everyone"
+        with self.assertRaisesRegex(SystemExit, "private, unlisted or public"):
+            self.run_upload(FakeGoogle())
+
+    def test_an_expired_link_says_what_to_renew(self):
+        g = FakeGoogle(token_reply=(400, {"error": "invalid_grant"}))
+        try:
+            with self.assertRaises(SystemExit) as cm:
+                self.run_upload(g)
+        finally:
+            g.close()
+        self.assertIn("YOUTUBE_REFRESH_TOKEN", str(cm.exception))
+        self.assertNotIn("rtok", str(cm.exception))
+        self.assertNotIn("csecret", str(cm.exception))
+
+    def test_not_set_up_does_nothing(self):
+        os.environ.pop("YOUTUBE_REFRESH_TOKEN")
+        self.assertEqual(cloud.main(["youtube", "--video", str(self.video)]), 0)
+
+    def test_nice_title(self):
+        self.assertEqual(cloud.nice_title("World briefing, 2026-12-15"), "World briefing, 15 Dec 2026")
+        self.assertEqual(cloud.nice_title("No date here"), "No date here")
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+class VideoTest(unittest.TestCase):
+    def test_video_matches_the_audio_length_with_a_title_card(self):
+        d = Path(tempfile.mkdtemp())
+        try:
+            mp3 = d / "World briefing, 2026-12-15.mp3"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=f=330:d=12", "-ar", "24000", "-ac",
+                            "1", "-b:a", "48k", str(mp3)], check=True)
+            out = d / "episode.mp4"
+            self.assertEqual(cloud.main(["video", "--audio", str(mp3), "--out", str(out),
+                                         "--title", "World briefing, 2026-12-15", "--cover", ""]), 0)
+            self.assertAlmostEqual(ffprobe_seconds(out), 12, delta=1.2)
+            self.assertEqual(decode_errors(out), "")
+            streams = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,width",
+                                      "-of", "csv=p=0", str(out)], capture_output=True, text=True).stdout
+            self.assertIn("h264,1280", streams)
+            self.assertIn("aac", streams)
+        finally:
+            shutil.rmtree(d)
+
+
 @unittest.skipUnless(os.environ.get("KOKORO_TEST") == "1", "set KOKORO_TEST=1 to use the real model")
 class RealKokoroTest(unittest.TestCase):
     def test_three_parts_with_real_voices_join_cleanly(self):

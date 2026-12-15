@@ -7,6 +7,8 @@
   send     send the episode to Telegram
   notify   send a short Telegram message (used when a run fails)
   chat-id  print the chats that have messaged the bot, to find your chat id
+  video    turn the episode into an MP4 with a still picture, for YouTube
+  youtube  upload that MP4 to your YouTube channel
 
 Only `speak` needs Kokoro; the other steps use the standard library.
 """
@@ -19,8 +21,10 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -324,6 +328,202 @@ def cmd_chat_id(a) -> int:
 
 
 # ---------------------------------------------------------------------------
+# YouTube
+# ---------------------------------------------------------------------------
+
+FONT_DIRS = ["/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/dejavu", "/Library/Fonts"]
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+
+def nice_title(title: str) -> str:
+    """'World briefing, 2026-12-15' becomes 'World briefing, 15 Dec 2026'."""
+    m = re.search(r"(\d{4})-(\d{2})-(\d{2})", title)
+    if not m:
+        return title
+    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not 1 <= mo <= 12:
+        return title
+    return title[:m.start()] + f"{d} {MONTHS[mo - 1]} {y}" + title[m.end():]
+
+
+def _font(bold: bool) -> str | None:
+    name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+    for d in FONT_DIRS:
+        if (Path(d) / name).exists():
+            return str(Path(d) / name)
+    return None
+
+
+def cmd_video(a) -> int:
+    audio, out = Path(a.audio), Path(a.out)
+    title = nice_title(a.title or audio.stem)
+    cover = Path(a.cover) if a.cover else None
+    if cover and cover.exists():
+        picture = ["-loop", "1", "-framerate", "1", "-i", str(cover)]
+        vf = "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,format=yuv420p"
+    else:
+        picture = ["-f", "lavfi", "-i", "color=c=0x101827:s=1280x720:r=1"]
+        bold, regular = _font(True), _font(False)
+        parts = []
+        if bold:
+            # Text goes through files, so no title can break the filter's quoting.
+            head, _, date = title.partition(", ")
+            texts = Path(tempfile.mkdtemp(prefix="cover"))  # a plain path, safe inside a filter
+            lines = [(head, bold, "white", 72, "(h/2)-90"), (date, regular or bold, "0xCBD5E1", 48, "(h/2)+10"),
+                     ("Read by an AI voice", regular or bold, "0x94A3B8", 30, "h-90")]
+            for i, (text, font, color, size, y) in enumerate(lines):
+                if not text:
+                    continue
+                tf = texts / f"{i}.txt"
+                tf.write_text(text, encoding="utf-8")
+                parts.append(f"drawtext=fontfile={font}:textfile={tf}:fontcolor={color}:fontsize={size}"
+                             f":x=(w-text_w)/2:y={y}")
+        vf = ",".join(parts + ["format=yuv420p"])
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *picture, "-i", str(audio),
+           "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage", "-r", "1",
+           "-c:a", "aac", "-b:a", "96k", "-shortest", "-movflags", "+faststart", str(out)]
+    start = time.time()
+    subprocess.run(cmd, check=True)
+    print(f"Made {out.name} ({out.stat().st_size / 1e6:.1f} MB) in {time.time() - start:.0f}s.", file=sys.stderr)
+    return 0
+
+
+def _post_form(url: str, data: dict) -> dict:
+    body = urllib.parse.urlencode(data).encode()
+    req = urllib.request.Request(url, data=body, method="POST",
+                                 headers={"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        info = _safe_json(e.read())
+        if info.get("error") == "invalid_grant":
+            raise SystemExit("Google turned down the YouTube sign-in (invalid_grant). The link has expired or was "
+                             "removed. Make a new refresh token and update the YOUTUBE_REFRESH_TOKEN secret.")
+        raise SystemExit(f"Google's sign-in answered HTTP {e.code}: {info.get('error_description') or info.get('error', '')}")
+
+
+def youtube_access_token() -> str:
+    cid = os.environ.get("YOUTUBE_CLIENT_ID", "").strip()
+    secret = os.environ.get("YOUTUBE_CLIENT_SECRET", "").strip()
+    refresh = os.environ.get("YOUTUBE_REFRESH_TOKEN", "").strip()
+    missing = [n for n, v in (("YOUTUBE_CLIENT_ID", cid), ("YOUTUBE_CLIENT_SECRET", secret),
+                              ("YOUTUBE_REFRESH_TOKEN", refresh)) if not v]
+    if missing:
+        raise SystemExit("These secrets aren't set: " + ", ".join(missing))
+    res = _post_form(os.environ.get("YOUTUBE_TOKEN_URL", "https://oauth2.googleapis.com/token"),
+                     {"client_id": cid, "client_secret": secret, "refresh_token": refresh,
+                      "grant_type": "refresh_token"})
+    if not res.get("access_token"):
+        raise SystemExit("Google's sign-in gave no access token.")
+    return res["access_token"]
+
+
+def youtube_description(script: Path | None) -> str:
+    """The briefing's opening paragraph, plus a line on how it was made. YouTube allows 5,000 bytes."""
+    lines = []
+    if script and script.exists():
+        paras = bp.paragraphs(bp.clean_script(script.read_text(encoding="utf-8", errors="replace")))
+        opening = next((p for p in paras if len(p) > 120), "")
+        lines.append(opening)
+    lines.append("Written with Claude and read by Kokoro, an open-source AI voice.")
+    text = "\n\n".join(x for x in lines if x).replace("<", "").replace(">", "")
+    while len(text.encode()) > 4900:
+        text = text[: int(len(text) * 0.9)].rsplit(" ", 1)[0] + "..."
+    return text
+
+
+CHUNK = 8 * 1024 * 1024  # a multiple of 256 KB, as resumable uploads require
+
+
+def cmd_youtube(a) -> int:
+    if not os.environ.get("YOUTUBE_REFRESH_TOKEN", "").strip():
+        print("YouTube isn't set up (no YOUTUBE_REFRESH_TOKEN secret), so this step does nothing.", file=sys.stderr)
+        return 0
+    video = Path(a.video)
+    privacy = (os.environ.get("YOUTUBE_PRIVACY") or a.privacy or "unlisted").strip().lower()
+    if privacy not in ("private", "unlisted", "public"):
+        raise SystemExit(f"YOUTUBE_PRIVACY must be private, unlisted or public, not {privacy!r}.")
+    title = nice_title(a.title or video.stem)[:100].replace("<", "").replace(">", "")
+    meta = {
+        "snippet": {"title": title, "description": youtube_description(Path(a.script) if a.script else None),
+                    "categoryId": "25", "tags": ["world news", "daily briefing", "podcast"]},
+        "status": {"privacyStatus": privacy, "selfDeclaredMadeForKids": False, "containsSyntheticMedia": True},
+    }
+    token = youtube_access_token()
+    total = video.stat().st_size
+    base = os.environ.get("YOUTUBE_UPLOAD_URL", "https://www.googleapis.com/upload/youtube/v3/videos")
+    req = urllib.request.Request(f"{base}?uploadType=resumable&part=snippet,status",
+                                 data=json.dumps(meta).encode(), method="POST",
+                                 headers={"Authorization": f"Bearer {token}",
+                                          "Content-Type": "application/json; charset=UTF-8",
+                                          "X-Upload-Content-Type": "video/mp4",
+                                          "X-Upload-Content-Length": str(total)})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            session = r.headers["Location"]
+    except urllib.error.HTTPError as e:
+        info = _safe_json(e.read()).get("error", {})
+        raise SystemExit(f"YouTube refused the upload (HTTP {e.code}): {info.get('message', '')}")
+    if not session:
+        raise SystemExit("YouTube gave no upload address.")
+    result = _upload_chunks(session, video, total, token)
+    vid = result.get("id")
+    status = result.get("status", {}).get("privacyStatus", privacy)
+    print(f"Uploaded {title} to YouTube as {status}: https://youtu.be/{vid}", file=sys.stderr)
+    if a.link_file:
+        Path(a.link_file).write_text(f"https://youtu.be/{vid}\n", encoding="utf-8")
+    return 0
+
+
+def _upload_chunks(session: str, video: Path, total: int, token: str) -> dict:
+    start, errors = 0, 0
+    with open(video, "rb") as f:
+        while True:
+            f.seek(start)
+            data = f.read(CHUNK)
+            end = start + len(data) - 1
+            req = urllib.request.Request(session, data=data, method="PUT", headers={
+                "Authorization": f"Bearer {token}", "Content-Type": "video/mp4",
+                "Content-Range": f"bytes {start}-{end}/{total}"})
+            try:
+                with urllib.request.urlopen(req, timeout=300) as r:
+                    return json.loads(r.read().decode())  # 200 or 201: done
+            except urllib.error.HTTPError as e:
+                if e.code == 308:  # more to send
+                    rng = e.headers.get("Range")
+                    start = int(rng.rsplit("-", 1)[1]) + 1 if rng else 0
+                    errors = 0
+                    continue
+                if e.code in (500, 502, 503, 504) and errors < 5:
+                    errors += 1
+                    time.sleep(min(60, 2 ** errors))
+                    start = _uploaded_so_far(session, total, token)
+                    continue
+                info = _safe_json(e.read()).get("error", {})
+                raise SystemExit(f"YouTube stopped the upload (HTTP {e.code}): {info.get('message', '')}")
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                if errors >= 5:
+                    raise
+                errors += 1
+                time.sleep(min(60, 2 ** errors))
+                start = _uploaded_so_far(session, total, token)
+
+
+def _uploaded_so_far(session: str, total: int, token: str) -> int:
+    req = urllib.request.Request(session, data=b"", method="PUT", headers={
+        "Authorization": f"Bearer {token}", "Content-Range": f"bytes */{total}"})
+    try:
+        with urllib.request.urlopen(req, timeout=60):
+            return total
+    except urllib.error.HTTPError as e:
+        if e.code == 308:
+            rng = e.headers.get("Range")
+            return int(rng.rsplit("-", 1)[1]) + 1 if rng else 0
+        raise
+
+
+# ---------------------------------------------------------------------------
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -348,9 +548,20 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("notify")
     p.add_argument("--text", required=True)
     sub.add_parser("chat-id")
+    p = sub.add_parser("video")
+    p.add_argument("--audio", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--title", default="")
+    p.add_argument("--cover", default="assets/cover.png")
+    p = sub.add_parser("youtube")
+    p.add_argument("--video", required=True)
+    p.add_argument("--title", default="")
+    p.add_argument("--script", default="")
+    p.add_argument("--privacy", default="unlisted")
+    p.add_argument("--link-file", default="")
     a = ap.parse_args(argv)
     return {"plan": cmd_plan, "speak": cmd_speak, "join": cmd_join, "send": cmd_send,
-            "notify": cmd_notify, "chat-id": cmd_chat_id}[a.cmd](a)
+            "notify": cmd_notify, "chat-id": cmd_chat_id, "video": cmd_video, "youtube": cmd_youtube}[a.cmd](a)
 
 
 if __name__ == "__main__":

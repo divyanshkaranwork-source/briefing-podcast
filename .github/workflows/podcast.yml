@@ -111,8 +111,47 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python podcast/cloud.py send --audio episode.mp3 --title "$TITLE"
 
+  youtube:
+    needs: [plan, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - id: check
+        env:
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+        run: |
+          if [ -n "$YOUTUBE_REFRESH_TOKEN" ]; then echo "enabled=true" >> "$GITHUB_OUTPUT"; else echo "YouTube isn't set up, so this job does nothing."; fi
+      - if: steps.check.outputs.enabled == 'true'
+        uses: actions/checkout@v5
+      - if: steps.check.outputs.enabled == 'true'
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - if: steps.check.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: episode
+      - if: steps.check.outputs.enabled == 'true'
+        name: Install ffmpeg
+        run: command -v ffmpeg || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+      - if: steps.check.outputs.enabled == 'true'
+        name: Make the video
+        env:
+          TITLE: ${{ needs.plan.outputs.title }}
+        run: python podcast/cloud.py video --audio episode.mp3 --out episode.mp4 --title "$TITLE"
+      - if: steps.check.outputs.enabled == 'true'
+        name: Upload to YouTube
+        env:
+          TITLE: ${{ needs.plan.outputs.title }}
+          SCRIPT: ${{ needs.plan.outputs.script }}
+          YOUTUBE_PRIVACY: ${{ vars.YOUTUBE_PRIVACY }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+        run: python podcast/cloud.py youtube --video episode.mp4 --title "$TITLE" --script "$SCRIPT"
+
   tell-me-if-it-failed:
-    needs: [plan, speak, publish]
+    needs: [plan, speak, publish, youtube]
     if: failure()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -125,4 +164,4 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           TITLE: ${{ needs.plan.outputs.title }}
         run: |
-          python3 podcast/cloud.py notify --text "Today's briefing podcast (${TITLE:-no title}) didn't finish. The run's log: $RUN_URL"
+          python3 podcast/cloud.py notify --text "Part of today's briefing podcast run (${TITLE:-no title}) failed. The run's log: $RUN_URL"
